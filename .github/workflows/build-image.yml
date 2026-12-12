@@ -1,9 +1,11 @@
-# Builds boot-uboot-sheng.img -- the Android boot image ABL chainloads -- and
-# publishes it as a GitHub Release asset.
+# Builds boot-uboot.img -- the Android boot image ABL chainloads -- for the
+# Xiaomi Poco F5 / Redmi Note 12 Turbo (marble) and publishes it as a GitHub
+# Release asset.
 #
 # Only the image is produced here. What it boots is decided at runtime by
-# /extlinux/extlinux.conf on the ESP, so this workflow does not need to know
-# anything about the rootfs, and changing the boot target never involves it.
+# /extlinux/extlinux.conf on the esp partition, so this workflow does not need
+# to know anything about the rootfs, and changing the boot target never
+# involves it.
 name: build-image
 
 on:
@@ -30,17 +32,16 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # 0.14.1 is what this tree's scripts/Makefile.zig is written against (the
-  # driver uses the .c calling convention).
-  ZIG_VERSION: '0.14.1'
   # Ubuntu 24.04's mkbootimg 1:34.0.4 installs /usr/bin/mkbootimg without the
   # gki module that script imports, so it aborts on startup. Take the script
   # and its gki/ tree from AOSP at this pinned commit instead.
   MKBOOTIMG_REV: 'd2bb0af5ba6d3198a3e99529c97eda1be0b5a093'
-  # u-boot.bin is ~1.03 MB; crossing roughly 1 MB of loaded size collides with
-  # what ABL still has resident. Well past the known-good size is a real
-  # failure, not a warning.
-  MAX_UBOOT_BYTES: 1200000
+  # u-boot.bin is ~1.55 MB today. A size regression past this budget is a
+  # failed build, not a warning: ABL chainloads the image and the loaded size
+  # is a hard budget on this board.
+  MAX_UBOOT_BYTES: 1800000
+  OS_VERSION: '16.0.0'
+  OS_PATCH_LEVEL: '2026-08'
 
 jobs:
   build:
@@ -53,9 +54,9 @@ jobs:
           set -euxo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu bison flex libssl-dev \
-            python3 python3-setuptools python3-dev swig \
-            bc
+            gcc-aarch64-linux-gnu bison flex libssl-dev libgnutls28-dev \
+            uuid-dev python3 python3-setuptools python3-wheel python3-dev \
+            python3-pyelftools swig bc liblzma-dev
 
       - name: Install mkbootimg
         run: |
@@ -75,57 +76,53 @@ jobs:
           sudo chmod +x /usr/local/bin/mkbootimg
           mkbootimg --help >/dev/null
 
-      - name: Install Zig
-        run: |
-          set -euxo pipefail
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          curl -fsSL -o /tmp/zig.tar.xz "$url"
-          tar -xJf /tmp/zig.tar.xz -C /opt
-          echo "/opt/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-          /opt/zig-x86_64-linux-${ZIG_VERSION}/zig version
-
       - name: Build
         run: |
           set -euxo pipefail
           export CROSS_COMPILE=aarch64-linux-gnu-
-          make sm8550_defconfig
+          # Never qcom_defconfig alone: the phone and board fragments carry
+          # everything that makes this image marble.
+          scripts/kconfig/merge_config.sh \
+            configs/qcom_defconfig \
+            board/qualcomm/qcom-phone.config \
+            board/qualcomm/xiaomi-marble.config
           make -j"$(nproc)"
 
       - name: Check the size budget
         run: |
           set -euo pipefail
-          size=$(stat -c %s u-boot-dtb.bin)
-          echo "u-boot-dtb.bin: ${size} bytes (limit ${MAX_UBOOT_BYTES})"
+          size=$(stat -c %s u-boot.bin)
+          echo "u-boot.bin: ${size} bytes (limit ${MAX_UBOOT_BYTES})"
           if [ "$size" -gt "$MAX_UBOOT_BYTES" ]; then
-            echo "::error::u-boot-dtb.bin is ${size} bytes; the loaded size is a hard budget on this board"
+            echo "::error::u-boot.bin is ${size} bytes; the loaded size is a hard budget on this board"
             exit 1
           fi
 
       - name: Pack boot.img
         run: |
           set -euxo pipefail
-          # Header v2 with no cmdline: U-Boot builds bootargs from the
-          # extlinux.conf APPEND line, so anything baked in here would be a
-          # rootfs assumption the image must not have.
+          # ABL requires the DTB to follow the gzipped kernel stream. The
+          # board DTB is a build artifact, so pack only after make has run.
+          gzip -9 -c u-boot.bin > u-boot-kernel.gz
+          cat u-boot-kernel.gz \
+            dts/upstream/src/arm64/qcom/sm8475-xiaomi-marble.dtb > u-boot-payload.gz
           mkbootimg \
-            --kernel u-boot-dtb.bin \
-            --dtb u-boot.dtb \
-            --base 0x00000000 \
-            --kernel_offset 0x00008000 \
-            --tags_offset 0x01e00000 \
+            --header_version 4 \
+            --kernel u-boot-payload.gz \
             --pagesize 4096 \
-            --header_version 2 \
-            -o boot-uboot-sheng.img
-          head -c 8 boot-uboot-sheng.img | grep -q 'ANDROID!'
-          sha256sum boot-uboot-sheng.img | tee boot-uboot-sheng.img.sha256
+            --os_version "${OS_VERSION}" \
+            --os_patch_level "${OS_PATCH_LEVEL}" \
+            -o boot-uboot.img
+          head -c 8 boot-uboot.img | grep -q 'ANDROID!'
+          sha256sum boot-uboot.img | tee boot-uboot.img.sha256
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: boot-uboot-sheng
+          name: boot-uboot-marble
           path: |
-            boot-uboot-sheng.img
-            boot-uboot-sheng.img.sha256
+            boot-uboot.img
+            boot-uboot.img.sha256
           retention-days: 30
           if-no-files-found: error
 
@@ -144,16 +141,16 @@ jobs:
           fi
 
           {
-            echo "U-Boot for the Xiaomi Pad 6S Pro 12.4 (sheng, SM8550), packed as"
-            echo "the Android boot image ABL chainloads from boot_a / boot_b."
+            echo "U-Boot for the Xiaomi Poco F5 / Redmi Note 12 Turbo (marble,"
+            echo "SM7475), packed as the Android boot image ABL chainloads from"
+            echo "boot_b."
             echo
             echo "Flash with:"
             echo
             echo '```'
-            echo "  nix run .#flash-uboot   # over SSH, writes both slots and verifies"
-            echo "  # or, from fastboot:"
-            echo "  fastboot flash boot_a boot-uboot-sheng.img"
-            echo "  fastboot flash boot_b boot-uboot-sheng.img"
+            echo "  fastboot flash boot_b boot-uboot.img"
+            echo "  fastboot set_active b"
+            echo "  fastboot reboot"
             echo '```'
             echo
             echo "It boots /extlinux/extlinux.conf from the FAT partition labelled"
@@ -161,12 +158,13 @@ jobs:
             echo "not in this image."
             echo
             echo '```'
-            stat -c 'u-boot-dtb.bin   %s bytes' u-boot-dtb.bin
-            stat -c 'boot-uboot-sheng.img %s bytes' boot-uboot-sheng.img
-            cat boot-uboot-sheng.img.sha256
+            stat -c 'u-boot.bin        %s bytes' u-boot.bin
+            stat -c 'u-boot-payload.gz %s bytes' u-boot-payload.gz
+            stat -c 'boot-uboot.img    %s bytes' boot-uboot.img
+            cat boot-uboot.img.sha256
             echo '```'
             echo
-            echo "Built from \`$(git rev-parse --short=12 HEAD)\` with zig ${ZIG_VERSION}."
+            echo "Built from \`$(git rev-parse --short=12 HEAD)\`."
           } > release-notes.md
 
           # --prerelease only when the box was ticked; a tag push has no input
@@ -178,11 +176,11 @@ jobs:
           fi
 
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" boot-uboot-sheng.img boot-uboot-sheng.img.sha256 --clobber
+            gh release upload "$tag" boot-uboot.img boot-uboot.img.sha256 --clobber
             if [ -n "$flag" ]; then gh release edit "$tag" --prerelease; fi
           else
             gh release create "$tag" \
-              boot-uboot-sheng.img boot-uboot-sheng.img.sha256 \
+              boot-uboot.img boot-uboot.img.sha256 \
               --title "$tag" \
               --notes-file release-notes.md \
               ${flag}
